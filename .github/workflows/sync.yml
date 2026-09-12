@@ -1,10 +1,14 @@
 name: Sync VS Code default themes
 
-on:
+"on":
+  # Re-validate the workflow whenever its definition changes.
+  push:
+    paths:
+      - .github/workflows/sync.yml
   schedule:
     # Monday 09:17 Asia/Shanghai (01:17 UTC).
     - cron: '17 1 * * 1'
-  workflow_dispatch:
+  workflow_dispatch: {}
 
 permissions: {}
 
@@ -25,12 +29,12 @@ jobs:
       files_json: ${{ steps.sync.outputs.files_json }}
     steps:
       - name: Check out the default branch
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.repository.default_branch }}
 
       - name: Check out upstream themes
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: microsoft/vscode
           ref: main
