@@ -1,0 +1,142 @@
+name: Sync VS Code default themes
+
+on:
+  schedule:
+    # Monday 09:17 Asia/Shanghai (01:17 UTC).
+    - cron: '17 1 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-vscode-default-themes
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      changed: ${{ steps.sync.outputs.changed }}
+      upstream_sha: ${{ steps.sync.outputs.upstream_sha }}
+      commit_sha: ${{ steps.sync.outputs.commit_sha }}
+      files_json: ${{ steps.sync.outputs.files_json }}
+    steps:
+      - name: Check out the default branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Check out upstream themes
+        uses: actions/checkout@v6
+        with:
+          repository: microsoft/vscode
+          ref: main
+          path: .upstream
+          fetch-depth: 1
+          sparse-checkout: extensions/theme-defaults/themes
+          persist-credentials: false
+
+      - name: Mirror and push themes
+        id: sync
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          source_dir=.upstream/extensions/theme-defaults/themes
+          if [[ ! -d "$source_dir" ]] || [[ -z "$(find "$source_dir" -type f -print -quit)" ]]; then
+            echo '::error::Upstream themes directory is missing or empty'
+            exit 1
+          fi
+
+          upstream_sha=$(git -C .upstream rev-parse HEAD)
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+          mkdir -p themes
+          rsync -a --delete "$source_dir/" themes/
+          git add -A -- themes/
+          if git diff --cached --quiet -- themes/; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          else
+            diff_status=$?
+            if [[ "$diff_status" -ne 1 ]]; then
+              exit "$diff_status"
+            fi
+          fi
+
+          files_json=$(git diff --cached --name-status -- themes/ | jq -Rs .)
+          echo "files_json=$files_json" >> "$GITHUB_OUTPUT"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "chore: sync VS Code default themes ($upstream_sha)"
+          commit_sha=$(git rev-parse HEAD)
+          git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"
+          echo "commit_sha=$commit_sha" >> "$GITHUB_OUTPUT"
+          echo 'changed=true' >> "$GITHUB_OUTPUT"
+
+  notify:
+    needs: sync
+    if: ${{ always() && (needs.sync.result == 'failure' || (needs.sync.result == 'success' && needs.sync.outputs.changed == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Notify through the tracking issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_HOST: github.com
+          NOTIFY_USER: ${{ vars.SYNC_NOTIFY_USER || 'Sha1rholder' }}
+          SYNC_RESULT: ${{ needs.sync.result }}
+          UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
+          COMMIT_SHA: ${{ needs.sync.outputs.commit_sha }}
+          FILES_JSON: ${{ needs.sync.outputs.files_json }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          marker='<!-- vscode-default-themes-sync-notifications -->'
+          title='VS Code主题同步通知'
+          body_file="$RUNNER_TEMP/sync-notification.md"
+
+          {
+            printf '%s\n\n' "$marker"
+            if [[ "$SYNC_RESULT" == success ]]; then
+              printf '@%s VS Code默认主题已同步\n\n' "$NOTIFY_USER"
+              printf -- '- 上游提交：[查看](https://github.com/microsoft/vscode/commit/%s)\n' "$UPSTREAM_SHA"
+              printf -- '- 本仓库提交：[查看](%s/%s/commit/%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$COMMIT_SHA"
+              printf -- '- 本次运行：[查看](%s)\n\n' "$RUN_URL"
+              printf '文件变化（A=新增，M=修改，D=删除，R=重命名）：\n\n```text\n'
+              # Keep the issue body below GitHub's size limit; the commit has the full diff.
+              jq -r 'if length > 40000 then .[:40000] + "\n…清单已截断，请查看提交中的完整差异" else . end' <<< "$FILES_JSON"
+              printf '\n```\n'
+            else
+              printf '@%s VS Code默认主题同步失败\n\n' "$NOTIFY_USER"
+              printf -- '- 同步状态：%s\n' "$SYNC_RESULT"
+              printf -- '- 运行日志：[查看失败步骤](%s)\n' "$RUN_URL"
+            fi
+          } > "$body_file"
+
+          # List all pages, including closed issues, to avoid search-index delays.
+          issue=$(gh api --method GET "repos/$GITHUB_REPOSITORY/issues" \
+            -f state=all -f per_page=100 --paginate --slurp \
+            | jq -c --arg marker "$marker" \
+              '[.[][] | select(.pull_request == null and .user.login == "github-actions[bot]" and .user.type == "Bot" and ((.body // "") | contains($marker)))] | sort_by(.number) | .[0] // empty')
+
+          if [[ -z "$issue" ]]; then
+            jq -n --arg title "$title" --rawfile body "$body_file" \
+              '{title: $title, body: $body}' \
+              | gh api --method POST "repos/$GITHUB_REPOSITORY/issues" --input - > /dev/null
+          else
+            issue_number=$(jq -r '.number' <<< "$issue")
+            if [[ "$(jq -r '.state' <<< "$issue")" == closed ]]; then
+              gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/$issue_number" \
+                -f state=open > /dev/null
+            fi
+            jq -n --rawfile body "$body_file" '{body: $body}' \
+              | gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$issue_number/comments" \
+                --input - > /dev/null
+          fi
