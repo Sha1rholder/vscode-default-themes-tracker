@@ -34,3 +34,27 @@
 实际站内或邮件送达取决于[个人通知设置](https://docs.github.com/en/subscriptions-and-notifications/get-started/configuring-notifications)。Issue服务或通知job本身不可用时无法通过该Issue告警，可另外在GitHub通知设置中开启Actions失败通知
 
 GitHub定时运行可能延迟；公开仓库连续60天无活动时，定时workflow可能自动停用，需要在Actions页面重新启用，参见[定时触发限制](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+
+## 生成可独立使用的完整暗色主题（只需要Python3，无需安装依赖）：
+
+```bash
+python3 scripts/merge_dark_theme.py
+```
+
+输出文件为仓库根目录的[2026-dark.json](2026-dark.json)，与本README同级，脚本不依赖当前工作目录
+
+按`dark_vs → dark_plus → dark_modern → 2026-dark`顺序在内存中合并，`themes/`源文件保持原样
+
+- 对象递归补齐缺失键，已有值以目标主题为准，包括`false`、空字符串和`null`
+- `tokenColors`按照VS Code加载顺序拼接，父主题规则在前、子主题规则在后，保留全部规则及原始顺序；其他已有数组整体保留
+- `colors`、`semanticTokenColors`及其他字段均参与合并
+- 保留最终主题自身的顶层`$schema`和`name`，不继承父主题的这两个字段；规则内部的`name`原样保留
+- 移除最终文件的`include`，输出带制表符缩进的标准JSON；输入支持JSONC注释和尾随逗号
+
+现有GitHub Actions同步流程会在镜像上游主题后运行脚本，将生成文件一起检测、提交并加入通知文件清单；生成失败会阻止提交
+
+运行验证：
+
+```bash
+python3 -B -m unittest discover -s tests -v
+```
