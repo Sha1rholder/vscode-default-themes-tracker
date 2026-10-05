@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/sync.yml
       - scripts/merge_dark_theme.py
+      - scripts/upstream_changes.py
       - tests/**
   schedule:
     # Monday 09:17 Asia/Shanghai (01:17 UTC).
@@ -27,6 +28,8 @@ jobs:
     outputs:
       changed: ${{ steps.sync.outputs.changed }}
       upstream_sha: ${{ steps.sync.outputs.upstream_sha }}
+      previous_upstream_sha: ${{ steps.sync.outputs.previous_upstream_sha }}
+      upstream_commits_json: ${{ steps.sync.outputs.upstream_commits_json }}
       commit_sha: ${{ steps.sync.outputs.commit_sha }}
       files_json: ${{ steps.sync.outputs.files_json }}
     steps:
@@ -34,8 +37,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
 
-      - name: Test theme generation
+      - name: Test theme generation and sync
         run: python3 -B -m unittest discover -s tests -v
 
       - name: Check out upstream themes
@@ -44,7 +48,9 @@ jobs:
           repository: microsoft/vscode
           ref: main
           path: .upstream
-          fetch-depth: 1
+          # Path-filtered logs need the complete range between snapshots.
+          # Sparse checkout uses blob filtering to avoid downloading other files.
+          fetch-depth: 0
           sparse-checkout: extensions/theme-defaults/themes
           persist-credentials: false
 
@@ -77,11 +83,16 @@ jobs:
             fi
           fi
 
+          upstream_changes=$(python3 scripts/upstream_changes.py)
+          previous_upstream_sha=$(jq -r '.previous_sha' <<< "$upstream_changes")
+          upstream_commits_json=$(jq -c '.commits' <<< "$upstream_changes")
+          echo "previous_upstream_sha=$previous_upstream_sha" >> "$GITHUB_OUTPUT"
+          echo "upstream_commits_json=$upstream_commits_json" >> "$GITHUB_OUTPUT"
           files_json=$(git diff --cached --name-status -- themes/ 2026-dark.json | jq -Rs .)
           echo "files_json=$files_json" >> "$GITHUB_OUTPUT"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m "chore: sync VS Code default themes ($upstream_sha)"
+          git commit -m "chore: sync VS Code default themes (upstream HEAD: $upstream_sha)"
           commit_sha=$(git rev-parse HEAD)
           git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"
           echo "commit_sha=$commit_sha" >> "$GITHUB_OUTPUT"
@@ -103,6 +114,8 @@ jobs:
           NOTIFY_USER: ${{ vars.SYNC_NOTIFY_USER || 'Sha1rholder' }}
           SYNC_RESULT: ${{ needs.sync.result }}
           UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
+          PREVIOUS_UPSTREAM_SHA: ${{ needs.sync.outputs.previous_upstream_sha }}
+          UPSTREAM_COMMITS_JSON: ${{ needs.sync.outputs.upstream_commits_json }}
           COMMIT_SHA: ${{ needs.sync.outputs.commit_sha }}
           FILES_JSON: ${{ needs.sync.outputs.files_json }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
@@ -116,9 +129,25 @@ jobs:
             printf '%s\n\n' "$marker"
             if [[ "$SYNC_RESULT" == success ]]; then
               printf '@%s VS Code默认主题已同步\n\n' "$NOTIFY_USER"
-              printf -- '- 上游提交：[查看](https://github.com/microsoft/vscode/commit/%s)\n' "$UPSTREAM_SHA"
+              printf -- '- 上游版本（同步时的HEAD）：[查看](https://github.com/microsoft/vscode/commit/%s)\n' "$UPSTREAM_SHA"
+              if [[ -n "$PREVIOUS_UPSTREAM_SHA" ]]; then
+                printf -- '- 上游范围：[查看](https://github.com/microsoft/vscode/compare/%s...%s)\n' "$PREVIOUS_UPSTREAM_SHA" "$UPSTREAM_SHA"
+              fi
               printf -- '- 本仓库提交：[查看](%s/%s/commit/%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$COMMIT_SHA"
               printf -- '- 本次运行：[查看](%s)\n\n' "$RUN_URL"
+              if [[ -z "$PREVIOUS_UPSTREAM_SHA" ]]; then
+                printf '首次同步，尚无上次上游版本，无法列出主题变更范围\n\n'
+              elif [[ "$(jq length <<< "$UPSTREAM_COMMITS_JSON")" == 0 ]]; then
+                printf '该范围内没有修改默认主题目录的上游提交；本次变化来自本仓库的镜像或生成结果\n\n'
+              else
+                printf '该范围内涉及默认主题的上游提交：\n\n'
+                # Keep subjects inside inline code, including any @mentions.
+                jq -r '.[:50][] | "- [\(.sha[:12])](https://github.com/microsoft/vscode/commit/\(.sha)) `\(.subject | gsub("`"; "\u0027") | .[:160])`"' <<< "$UPSTREAM_COMMITS_JSON"
+                if [[ "$(jq length <<< "$UPSTREAM_COMMITS_JSON")" -gt 50 ]]; then
+                  printf '\n…提交清单已截断，请查看上游范围中的完整记录\n'
+                fi
+                printf '\n'
+              fi
               printf '文件变化（A=新增，M=修改，D=删除，R=重命名）：\n\n```text\n'
               # Keep the issue body below GitHub's size limit; the commit has the full diff.
               jq -r 'if length > 40000 then .[:40000] + "\n…清单已截断，请查看提交中的完整差异" else . end' <<< "$FILES_JSON"

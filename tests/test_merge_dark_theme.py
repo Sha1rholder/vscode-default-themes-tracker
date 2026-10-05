@@ -17,6 +17,7 @@ from scripts.merge_dark_theme import (
     parse_jsonc,
     read_theme,
 )
+from scripts.upstream_changes import collect_changes
 
 
 class JsoncTests(unittest.TestCase):
@@ -148,6 +149,7 @@ def copy_inputs(root):
     (root / "scripts").mkdir(parents=True)
     (root / "themes").mkdir()
     shutil.copy2(ROOT / "scripts" / "merge_dark_theme.py", root / "scripts")
+    shutil.copy2(ROOT / "scripts" / "upstream_changes.py", root / "scripts")
     for name in THEME_FILES:
         shutil.copy2(ROOT / "themes" / name, root / "themes")
 
@@ -179,11 +181,14 @@ class WorkflowTests(unittest.TestCase):
         source = self.upstream / "extensions" / "theme-defaults" / "themes"
         shutil.copytree(self.root / "themes", source)
         self.run_command("git", "init", str(self.upstream))
+        self.run_command("git", "-C", str(self.upstream), "add", ".")
         self.run_command("git", "-C", str(self.upstream), "-c", "user.name=Test",
                          "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "Upstream")
         workflow = (ROOT / ".github" / "workflows" / "sync.yml").read_text()
         block = workflow.split("      - name: Mirror and push themes\n", 1)[1]
         self.shell = textwrap.dedent(block.split("        run: |\n", 1)[1].split("\n  notify:", 1)[0])
+        notification = workflow.split("      - name: Notify through the tracking issue\n", 1)[1]
+        self.notify_shell = textwrap.dedent(notification.split("        run: |\n", 1)[1])
 
     def run_command(self, *command):
         return subprocess.run(command, cwd=self.root, env=self.env,
@@ -192,6 +197,48 @@ class WorkflowTests(unittest.TestCase):
     def run_sync(self):
         return subprocess.run(["bash", "-c", self.shell], cwd=self.root, env=self.env,
                               text=True, capture_output=True)
+
+    def outputs(self):
+        return dict(line.split("=", 1) for line in (self.base / "outputs").read_text().splitlines())
+
+    def upstream_commit(self, subject):
+        self.run_command("git", "-C", str(self.upstream), "add", ".")
+        self.run_command("git", "-C", str(self.upstream), "-c", "user.name=Test",
+                         "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", subject)
+        return self.run_command("git", "-C", str(self.upstream), "rev-parse", "HEAD")
+
+    def record_snapshot(self, sha=None, legacy=True):
+        sha = sha or self.run_command("git", "-C", str(self.upstream), "rev-parse", "HEAD")
+        label = sha if legacy else f"upstream HEAD: {sha}"
+        self.run_command("git", "commit", "--allow-empty", "-m",
+                         f"chore: sync VS Code default themes ({label})")
+        return sha
+
+    def make_generated_theme_stale(self):
+        (self.root / "2026-dark.json").write_text("{}\n")
+        self.run_command("git", "add", "2026-dark.json")
+        self.run_command("git", "commit", "-m", "Stale generated theme")
+
+    def render_notification(self, outputs, result="success"):
+        # Execute the actual notification step, with all GitHub API calls local.
+        mock_bin = self.base / "bin"
+        mock_bin.mkdir(exist_ok=True)
+        mock_gh = mock_bin / "gh"
+        mock_gh.write_text('#!/bin/bash\nif [[ "$*" == *"--method GET"* ]]; then\n'
+                           '  echo "[[]]"\nelse\n  cat > "$RUNNER_TEMP/request.json"\nfi\n')
+        mock_gh.chmod(0o755)
+        env = dict(self.env, PATH=f"{mock_bin}{os.pathsep}{self.env['PATH']}",
+                   RUNNER_TEMP=str(self.base), NOTIFY_USER="Test", SYNC_RESULT=result,
+                   GITHUB_SERVER_URL="https://github.com", GITHUB_REPOSITORY="test/tracker",
+                   RUN_URL="https://github.com/test/tracker/actions/runs/1",
+                   UPSTREAM_SHA=outputs.get("upstream_sha", ""),
+                   PREVIOUS_UPSTREAM_SHA=outputs.get("previous_upstream_sha", ""),
+                   UPSTREAM_COMMITS_JSON=outputs.get("upstream_commits_json", ""),
+                   COMMIT_SHA=outputs.get("commit_sha", ""), FILES_JSON=outputs.get("files_json", ""))
+        process = subprocess.run(["bash", "-c", self.notify_shell], cwd=self.root, env=env,
+                                 text=True, capture_output=True)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        return json.loads((self.base / "request.json").read_text())["body"]
 
     def test_unchanged_run_does_not_commit(self):
         before = self.run_command("git", "rev-parse", "HEAD")
@@ -213,6 +260,117 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(json.loads(outputs["files_json"]), "M\t2026-dark.json\n")
         self.assertEqual(outputs["commit_sha"], self.run_command("git", "rev-parse", "origin/main"))
         self.assertEqual(json.loads((self.root / "2026-dark.json").read_text()), build_theme())
+
+    def test_theme_commit_is_attributed_instead_of_unrelated_head(self):
+        previous = self.record_snapshot()
+        # Non-sync commits between snapshots must not erase the baseline.
+        self.run_command("git", "commit", "--allow-empty", "-m", "Update generator")
+        source = self.upstream / "extensions/theme-defaults/themes"
+        (source / "nested").mkdir()
+        (source / "nested/new.json").write_text('{"name": "New"}\n')
+        (source / "nested/remove.json").write_text("{}\n")
+        added = self.upstream_commit('Add theme with `quotes` and @someone')
+        (source / "nested/remove.json").unlink()
+        deleted = self.upstream_commit("Remove theme")
+        (self.upstream / "unrelated.txt").write_text("Unrelated fix\n")
+        head = self.upstream_commit("Fix memory leak")
+        result = self.run_sync()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        outputs = self.outputs()
+        self.assertEqual(outputs["previous_upstream_sha"], previous)
+        self.assertEqual(outputs["upstream_sha"], head)
+        self.assertEqual([commit["sha"] for commit in json.loads(outputs["upstream_commits_json"])],
+                         [added, deleted])
+        self.assertIn(f"upstream HEAD: {head}", self.run_command("git", "log", "-1", "--format=%s"))
+        body = self.render_notification(outputs)
+        self.assertIn(f"/compare/{previous}...{head}", body)
+        self.assertIn(f"/commit/{added}", body)
+        self.assertIn(f"/commit/{deleted}", body)
+        self.assertIn("`Add theme with 'quotes' and @someone`", body)
+        self.assertIn("上游版本（同步时的HEAD）", body)
+        self.assertNotIn("Fix memory leak", body)
+        self.assertNotIn("- 上游提交：", body)
+
+        # The new subject format becomes the baseline for the next changed run.
+        (source / "nested/new.json").write_text('{"name": "Changed"}\n')
+        next_theme = self.upstream_commit("Change theme again")
+        result = self.run_sync()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs()["previous_upstream_sha"], head)
+        self.assertEqual([commit["sha"] for commit in json.loads(self.outputs()["upstream_commits_json"])],
+                         [next_theme])
+
+    def test_unchanged_run_preserves_range_until_next_theme_change(self):
+        previous = self.record_snapshot()
+        self.upstream_commit("Unrelated HEAD on unchanged run")
+        result = self.run_sync()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs()["changed"], "false")
+        source = self.upstream / "extensions/theme-defaults/themes/new.json"
+        source.write_text("{}\n")
+        changed = self.upstream_commit("Add theme after unchanged run")
+        result = self.run_sync()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs()["previous_upstream_sha"], previous)
+        self.assertEqual([commit["sha"] for commit in json.loads(self.outputs()["upstream_commits_json"])],
+                         [changed])
+
+    def test_generated_only_change_does_not_attribute_unrelated_commits(self):
+        self.record_snapshot(legacy=False)
+        self.upstream_commit("Unrelated upstream change")
+        self.make_generated_theme_stale()
+        result = self.run_sync()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.outputs()["upstream_commits_json"]), [])
+        body = self.render_notification(self.outputs())
+        self.assertIn("没有修改默认主题目录的上游提交", body)
+        self.assertNotIn("Unrelated upstream change", body)
+
+    def test_first_sync_does_not_invent_attribution(self):
+        self.make_generated_theme_stale()
+        result = self.run_sync()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        outputs = self.outputs()
+        self.assertEqual(outputs["previous_upstream_sha"], "")
+        self.assertEqual(json.loads(outputs["upstream_commits_json"]), [])
+        body = self.render_notification(outputs)
+        self.assertIn("首次同步", body)
+        self.assertNotIn("/compare/", body)
+
+    def test_missing_or_diverged_upstream_blocks_commit(self):
+        original = self.run_command("git", "-C", str(self.upstream), "rev-parse", "HEAD")
+        for sha in ("0" * 40, self.upstream_commit("Future snapshot")):
+            with self.subTest(sha=sha):
+                self.record_snapshot(sha)
+                self.run_command("git", "-C", str(self.upstream), "checkout", original)
+                self.make_generated_theme_stale()
+                before = self.run_command("git", "rev-parse", "HEAD")
+                result = self.run_sync()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Cannot establish upstream range", result.stderr)
+                self.assertEqual(before, self.run_command("git", "rev-parse", "HEAD"))
+
+    def test_equal_upstream_snapshots_have_no_theme_commits(self):
+        sha = self.record_snapshot()
+        self.assertEqual(collect_changes(self.root), {"previous_sha": sha, "commits": []})
+
+    def test_notification_failure_does_not_need_attribution_outputs(self):
+        body = self.render_notification({}, result="failure")
+        self.assertIn("同步失败", body)
+        self.assertIn("查看失败步骤", body)
+
+    def test_large_commit_list_is_truncated_with_range_link(self):
+        outputs = {"upstream_sha": "b" * 40, "previous_upstream_sha": "a" * 40,
+                   "files_json": json.dumps("M\tthemes/test.json\n"),
+                   "upstream_commits_json": json.dumps([
+                       {"sha": f"{index:040x}", "subject": f"Theme change {index}"}
+                       for index in range(60)
+                   ])}
+        body = self.render_notification(outputs)
+        self.assertIn("提交清单已截断", body)
+        self.assertIn("/compare/", body)
+        self.assertIn("`Theme change 49`", body)
+        self.assertNotIn("`Theme change 50`", body)
 
     def test_invalid_upstream_blocks_commit(self):
         before = self.run_command("git", "rev-parse", "HEAD")
