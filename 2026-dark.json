@@ -293,7 +293,6 @@
 		"agentsBadge.foreground": "#FFFFFF",
 		"agentsUnreadBadge.background": "#307E9F",
 		"agentsUnreadBadge.foreground": "#FFFFFF",
-		"agentsBottomPanel.border": "#00000000",
 		"button.secondaryBackground": "#00000000",
 		"button.secondaryForeground": "#CCCCCC",
 		"chat.slashCommandBackground": "#26477866",
@@ -327,8 +326,7 @@
 		"tab.selectedForeground": "#FFFFFF",
 		"list.activeSelectionIconForeground": "#FFF",
 		"terminal.inactiveSelectionBackground": "#3A3D41",
-		"actionBar.toggledBackground": "#383a49",
-		"agentsCard.border": "#00000000"
+		"actionBar.toggledBackground": "#383a49"
 	},
 	"tokenColors": [
 		{
